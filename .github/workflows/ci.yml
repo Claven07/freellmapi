@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, 'fix/issue-2504-investigation']
+    branches: [main]
   pull_request:
     branches: [main]
 
