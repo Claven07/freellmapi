@@ -1543,3 +1543,69 @@ describe('npm-undici dispatcher is driven by npm-undici fetch (#2155)', () => {
     }
   });
 });
+
+
+describe('SOCKS provider redirect handling', () => {
+  it('follows HTTPS redirects and strips credentials across origins', async () => {
+    applyProxyUrl('socks5://127.0.0.1:1080');
+    const calls: any[] = [];
+    const responses = [
+      { statusCode: 301, statusMessage: 'Moved Permanently', headers: { location: 'https://api2.example.com/v1' } },
+      { statusCode: 200, statusMessage: 'OK', headers: {} },
+    ];
+    const request = ((_opts: any, cb: any) => {
+      calls.push(_opts);
+      const req = new EventEmitter() as any;
+      req.write = () => {};
+      req.destroy = () => {};
+      req.end = () => {
+        const details = responses.shift()!;
+        const res = new EventEmitter() as any;
+        Object.assign(res, details);
+        res.destroy = () => {};
+        cb(res);
+        setImmediate(() => res.emit('end'));
+      };
+      return req;
+    }) as any;
+    vi.spyOn(https, 'request').mockImplementation(request);
+
+    const response = await proxyFetch(
+      'https://api.example.com/v1',
+      { method: 'POST', headers: { authorization: 'Bearer secret', 'content-type': 'application/json' }, body: '{"input":"hello"}' },
+      'openrouter',
+    );
+
+    expect(response.status).toBe(200);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].hostname).toBe('api.example.com');
+    expect(calls[1].hostname).toBe('api2.example.com');
+    expect(calls[1].method).toBe('GET'); // Fetch-compatible 301 POST rewrite
+    expect(calls[1].headers.authorization).toBeUndefined();
+    expect(calls[1].headers['content-type']).toBeUndefined();
+  });
+
+  it('keeps custom-provider redirects manual for the SSRF guard', async () => {
+    applyProxyUrl('socks5://127.0.0.1:1080');
+    const req = new EventEmitter() as any;
+    req.write = () => {};
+    req.destroy = () => {};
+    req.end = () => {
+      const res = new EventEmitter() as any;
+      res.statusCode = 301;
+      res.statusMessage = 'Moved Permanently';
+      res.headers = { location: 'https://other.example.com/v1' };
+      res.destroy = () => {};
+      callback(res);
+      setImmediate(() => res.emit('end'));
+    };
+    let callback: (res: any) => void;
+    vi.spyOn(https, 'request').mockImplementation(((_opts: any, cb: any) => {
+      callback = cb;
+      return req;
+    }) as any);
+
+    await expect(proxyFetch('https://api.example.com/v1', undefined, 'custom'))
+      .rejects.toThrow('redirects are not followed for custom providers');
+  });
+});
