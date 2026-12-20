@@ -740,6 +740,78 @@ export function socksHostnameLookup(
   callback(null, hostname, 4);
 }
 
+/** Follow HTTP redirects for SOCKS requests like the Fetch API does.
+ * Custom-provider calls set redirect:'manual' in proxyFetch and therefore
+ * never enter this loop; their SSRF guard remains authoritative. */
+async function socksFetchWithRedirects(
+  url: string,
+  init: RequestInit | undefined,
+  agent: http.Agent | undefined,
+  platform: string | undefined,
+  type: ProxyRequestType,
+  timeoutMs: number | undefined,
+): Promise<Response> {
+  const redirectMode = init?.redirect ?? 'follow';
+  let currentUrl = url;
+  let currentInit = init;
+  const visited = new Set<string>();
+
+  for (let redirects = 0; ; redirects++) {
+    if (visited.has(currentUrl)) throw new TypeError('fetch failed: redirect loop');
+    visited.add(currentUrl);
+    const response = await socksFetchWithRedirects(currentUrl, { ...currentInit, redirect: 'manual' }, agent, platform, type, timeoutMs);
+    if (!REDIRECT_STATUSES.has(response.status) || redirectMode === 'manual') return response;
+    if (redirectMode === 'error') {
+      await response.body?.cancel().catch(() => undefined);
+      throw new TypeError('fetch failed: redirect mode is set to error');
+    }
+    const location = response.headers.get('location');
+    if (!location) return response;
+    if (redirects >= 19) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new TypeError('fetch failed: maximum redirect count exceeded');
+    }
+    let next: URL;
+    try { next = new URL(location, currentUrl); }
+    catch {
+      await response.body?.cancel().catch(() => undefined);
+      throw new TypeError('fetch failed: invalid redirect URL');
+    }
+    if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+      await response.body?.cancel().catch(() => undefined);
+      throw new TypeError('fetch failed: redirect URL must use HTTP or HTTPS');
+    }
+    const previous = new URL(currentUrl);
+    const crossOrigin = previous.origin !== next.origin;
+    let method = currentInit?.method ?? 'GET';
+    let body = currentInit?.body;
+    const headers = new Headers(currentInit?.headers);
+    if (((response.status === 301 || response.status === 302) && method.toUpperCase() === 'POST') ||
+        (response.status === 303 && method.toUpperCase() !== 'HEAD')) {
+      method = 'GET';
+      body = undefined;
+      headers.delete('content-encoding');
+      headers.delete('content-language');
+      headers.delete('content-length');
+      headers.delete('content-location');
+      headers.delete('content-type');
+      headers.delete('transfer-encoding');
+    } else if ((response.status === 307 || response.status === 308) && body && typeof body === 'object' && 'getReader' in body) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new TypeError('fetch failed: cannot replay a streaming request body after a 307/308 redirect');
+    }
+    if (crossOrigin) {
+      headers.delete('authorization');
+      headers.delete('cookie');
+      headers.delete('cookie2');
+      headers.delete('proxy-authorization');
+    }
+    await response.body?.cancel().catch(() => undefined);
+    currentUrl = next.toString();
+    currentInit = { ...currentInit, method, headers, body };
+  }
+}
+
 function socksFetch(
   urlStr: string,
   init: RequestInit | undefined,
@@ -1071,7 +1143,7 @@ async function dispatchFetch(
     const resolved = await resolvePerKeyDispatcher(target);
     if (!resolved) throw modelEgressProxyError(`could not open the proxy ${redactProxyUrl(target)}`);
     if (resolved.isSocks) {
-      return socksFetch(url, init, resolved.dispatcher as http.Agent, platform, requestType, timeoutMs);
+      return socksFetchWithRedirects(url, init, resolved.dispatcher as http.Agent, platform, requestType, timeoutMs);
     }
     return fetchWithDispatcher(url, init, resolved.dispatcher);
   }
@@ -1086,7 +1158,7 @@ async function dispatchFetch(
       const resolved = await resolvePerKeyDispatcher(perKeyUrl);
       if (resolved) {
         if (resolved.isSocks) {
-          return socksFetch(url, init, resolved.dispatcher as http.Agent, platform, requestType, timeoutMs);
+          return socksFetchWithRedirects(url, init, resolved.dispatcher as http.Agent, platform, requestType, timeoutMs);
         }
         return fetchWithDispatcher(url, init, resolved.dispatcher);
       }
@@ -1124,7 +1196,7 @@ async function dispatchFetch(
 
   // SOCKS proxy → http/https fallback
   if (resolved.isSocks) {
-    return socksFetch(url, init, resolved.dispatcher as http.Agent, platform, requestType, timeoutMs);
+    return socksFetchWithRedirects(url, init, resolved.dispatcher as http.Agent, platform, requestType, timeoutMs);
   }
 
   // HTTP/HTTPS proxy → npm undici fetch + its ProxyAgent (#2155).
@@ -1300,7 +1372,7 @@ export async function probeProxyUrl(
         return { ok: false, latencyMs: Date.now() - started, target, error: 'Failed to build a proxy agent for the given URL' };
       }
       if (resolved.isSocks) {
-        response = await socksFetch(target, { signal: AbortSignal.timeout(timeoutMs) }, resolved.dispatcher as http.Agent, undefined, 'unknown', timeoutMs);
+        response = await socksFetchWithRedirects(target, { signal: AbortSignal.timeout(timeoutMs) }, resolved.dispatcher as http.Agent, undefined, 'unknown', timeoutMs);
       } else {
         response = await fetchWithDispatcher(target, { signal: AbortSignal.timeout(timeoutMs) }, resolved.dispatcher);
       }
