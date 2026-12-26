@@ -50,6 +50,40 @@
 
 **Fix:** Open tray → `Open Logs Folder` → `freeapi.log` (`desktop/src/logger.ts` tee, `installFileLogger` before server boot). Or use `docker logs`.
 
+## Windows: localhost connections stall with BBR / BBR2
+
+**Symptom:** The desktop server is running, but the dashboard or a local API client times out, stalls, or stops making progress when connecting to `127.0.0.1` / `localhost`.
+
+**Possible cause:** There are independent reports of Windows 11 localhost connectivity problems when BBR/BBR2 is configured as a TCP congestion provider. Some reports also identify the IPv4/IPv6 loopback Large MTU setting as part of the condition. A public reproduction describes small loopback TCP transfers whose payload arrives but whose connection-close notification (FIN) is delayed. This is an operating-system/network-stack compatibility report, not proof that every FreeLLMAPI hang has this cause.
+
+**Check the configuration (read-only):** Open PowerShell and run:
+
+```powershell
+Get-NetTCPSetting | Format-Table SettingName, CongestionProvider -AutoSize
+netsh int ipv4 show global
+netsh int ipv6 show global
+```
+
+Look for a `BBR` / `BBR2` congestion provider in the TCP templates and the `Loopback Large MTU` state for each IP family. FreeLLMAPI may log this configuration snapshot after its dashboard monitor detects a stuck load. A match is a clue only; it does not establish the cause of the timeout.
+
+**Optional workaround to test:** Only after recording the current IPv4/IPv6 values and confirming that this configuration matches your environment, an administrator can temporarily disable Large MTU for the affected loopback family:
+
+```powershell
+netsh int ipv4 set global loopbacklargemtu=disabled
+netsh int ipv6 set global loopbacklargemtu=disabled
+```
+
+Test localhost connectivity again. Restore each setting to the value you recorded before the test. For example, if both were originally enabled:
+
+```powershell
+netsh int ipv4 set global loopbacklargemtu=enabled
+netsh int ipv6 set global loopbacklargemtu=enabled
+```
+
+These commands change machine-wide Windows networking configuration and require an elevated terminal. Do not apply them blindly or assume that `enabled` is the right restoration value for your machine. Microsoft's loopback performance guidance says the defaults can vary by Windows version and advises against changing defaults on general-purpose Windows computers; treat this only as a targeted troubleshooting experiment. FreeLLMAPI never changes these settings automatically.
+
+**References:** [Microsoft Q&A: Fix BBR2 bugs on Windows 11](https://learn.microsoft.com/en-us/answers/questions/3879946/fix-bbr2-bugs-on-windows-11), [Microsoft: TCP/IP performance known issues](https://learn.microsoft.com/troubleshoot/windows-server/networking/tcpip-performance-known-issues), and the community [Windows BBR2 loopback reproduction](https://github.com/sentinelb51/win-bbr).
+
 ## Windows: "Smart App Control blocked an app that may be unsafe"
 
 **Symptom:** On Windows 11 with Smart App Control on, the `FreeLLMAPI-Setup-*.exe` installer (or the app it installs) is blocked with "could not verify the publisher" and there is no "Run anyway" button (#1933).
