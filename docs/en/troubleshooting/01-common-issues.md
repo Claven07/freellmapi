@@ -69,15 +69,15 @@ Look for a `BBR` / `BBR2` congestion provider in the TCP templates and the `Loop
 **Optional workaround to test:** Only after recording the current IPv4/IPv6 values and confirming that this configuration matches your environment, an administrator can temporarily disable Large MTU for the affected loopback family:
 
 ```powershell
-netsh int ipv4 set global loopbacklargemtu=disabled
-netsh int ipv6 set global loopbacklargemtu=disabled
+netsh int ipv4 set global loopbacklargemtu=disable
+netsh int ipv6 set global loopbacklargemtu=disable
 ```
 
 Test localhost connectivity again. Restore each setting to the value you recorded before the test. For example, if both were originally enabled:
 
 ```powershell
-netsh int ipv4 set global loopbacklargemtu=enabled
-netsh int ipv6 set global loopbacklargemtu=enabled
+netsh int ipv4 set global loopbacklargemtu=enable
+netsh int ipv6 set global loopbacklargemtu=enable
 ```
 
 These commands change machine-wide Windows networking configuration and require an elevated terminal. Do not apply them blindly or assume that `enabled` is the right restoration value for your machine. Microsoft's loopback performance guidance says the defaults can vary by Windows version and advises against changing defaults on general-purpose Windows computers; treat this only as a targeted troubleshooting experiment. FreeLLMAPI never changes these settings automatically.

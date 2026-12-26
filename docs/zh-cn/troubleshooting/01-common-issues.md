@@ -69,15 +69,15 @@ netsh int ipv6 show global
 **可选测试性解决方法：** 只有在记录了 IPv4/IPv6 当前值并确认环境与上述情况相符后，管理员才可以临时关闭受影响环回协议族的 Large MTU：
 
 ```powershell
-netsh int ipv4 set global loopbacklargemtu=disabled
-netsh int ipv6 set global loopbacklargemtu=disabled
+netsh int ipv4 set global loopbacklargemtu=disable
+netsh int ipv6 set global loopbacklargemtu=disable
 ```
 
 然后再次测试 localhost 连接。测试结束后，将每项设置恢复为测试前记录的值。例如，如果两项原本均为 enabled：
 
 ```powershell
-netsh int ipv4 set global loopbacklargemtu=enabled
-netsh int ipv6 set global loopbacklargemtu=enabled
+netsh int ipv4 set global loopbacklargemtu=enable
+netsh int ipv6 set global loopbacklargemtu=enable
 ```
 
 这些命令会修改整台计算机的 Windows 网络配置，需要在管理员终端中运行。不要盲目执行，也不要假定所有计算机都应该恢复为 `enabled`。微软的环回性能指南指出，不同 Windows 版本的默认值可能不同，并建议不要更改普通 Windows 计算机上的默认设置；请仅将此方法作为有针对性的故障排查实验。FreeLLMAPI 不会自动修改这些设置。
