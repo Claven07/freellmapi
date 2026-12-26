@@ -165,7 +165,7 @@ export function watchDashboardHealth(win: BrowserWindow): void {
   function recover(why: string, kind?: Problem['kind']): void {
     if (!alive() || recoveredSeq === loadSeq) return;
     recoveredSeq = loadSeq;
-    if (kind === 'not-loaded') reportWindowsLoopbackDiagnostics();
+    reportWindowsLoopbackDiagnostics();
     const action = nextRecovery(attempts);
     attempts += 1;
     notResponding = kind === 'not-responding';
