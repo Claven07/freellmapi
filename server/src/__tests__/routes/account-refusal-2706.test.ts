@@ -51,6 +51,12 @@ const e403 = (text: string) => () => Object.assign(new Error(text), { status: 40
 const AION = e403('Aion Labs API error 403: Free-tier access requires a verified payment card. Add one on the Billing page of your dashboard (https://api.aionlabs.ai/app/billing/); nothing is charged. Topping up credits also verifies the account.');
 const PLUS = e403('TokenReply API error 403: This model requires a Plus subscription.');
 const BARE = e403('Aion Labs API error 403: Forbidden');
+// Captured from Septor Labs, 28 Dec 2026 (#2705): the model left the free
+// set, the free routes on the same key kept serving.
+const SEPTOR = () => Object.assign(new Error(
+  'Septor Labs API error 402: Insufficient credits to complete this request. '
+  + 'Free models such as minimax-m2.5-free need no credits. Add credits: https://septor.example/credits',
+), { status: 402 });
 const RATE_LIMITED = () => Object.assign(new Error('Groq API error 429: Too many requests'), { status: 429, retryAfterMs: 5 * 60_000 });
 
 let app: Express;
@@ -261,5 +267,55 @@ describe('a refused account or plan reaches the client as what it is (#2706)', (
     expectRefusal(await chat(refused.model_id));
     getDb().prepare('DELETE FROM requests').run();
     expect((await chat(refused.model_id)).status).toBe(429);
+  });
+
+  // #2705: a 402 credit gate gets the same answer, first request and during
+  // the day-long credit bench (replayed from the request log).
+  it('chat: a Septor 402 credit gate is quoted, not a 429 with a return time', async () => {
+    addKey('mistral', 'septor');
+    answers.set('septor', SEPTOR);
+
+    const first = await chat(refused.model_id);
+    expectRefusal(first, 'Septor Labs');
+    expect(first.json.error.message).toContain('Free models such as minimax-m2.5-free need no credits');
+
+    const second = await chat(refused.model_id);
+    expectRefusal(second, 'Septor Labs');
+    expect(second.json.error.message).toBe(first.json.error.message);
+    expect(calls).toEqual(['septor']);
+  });
+
+  it('/v1/messages: the Anthropic envelope with permission_error for a credit gate', async () => {
+    addKey('mistral', 'septor');
+    answers.set('septor', SEPTOR);
+    for (let i = 0; i < 2; i++) {
+      const res = await post('/v1/messages', { model: refused.model_id, max_tokens: 64, messages, stream: false });
+      expectRefusal(res, 'Septor Labs');
+      expect(res.json.type).toBe('error');
+    }
+    expect(calls).toEqual(['septor']);
+  });
+
+  it('credit gate: a sibling key with credits is tried at once', async () => {
+    addKey('mistral', 'septor');
+    addKey('mistral', 'credited');
+    answers.set('septor', SEPTOR);
+    for (let i = 0; i < 3; i++) expect((await chat(refused.model_id)).status).toBe(200);
+    expect(calls.filter(k => k === 'septor').length).toBeLessThanOrEqual(1);
+    expect(calls).toContain('credited');
+  });
+
+  it('a credit gate in a chain with a rate limit keeps its 429', async () => {
+    addKey('mistral', 'septor');
+    addKey('groq', 'busy');
+    answers.set('septor', SEPTOR);
+    answers.set('busy', RATE_LIMITED);
+    for (let i = 0; i < 2; i++) {
+      const res = await chat('auto');
+      expect(res.status).toBe(429);
+      expect(res.json.error.pausedKeyCount).toBe(1);
+      expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(280);
+      expect(Number(res.headers.get('retry-after'))).toBeLessThanOrEqual(300);
+    }
   });
 });

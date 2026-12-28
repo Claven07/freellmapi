@@ -68,6 +68,7 @@ import {
   isBareForbiddenError,
   isAccountSuspendedError,
   isAccountRefusalError,
+  isCreditGateRefusalError,
   isProviderBadRequestError,
   isProviderDegradedError,
   isProviderLevelError,
@@ -293,16 +294,22 @@ export function applyCooldownForError(route: RouteResult, err: any, skipKeys: Se
   // same round trip again — on a platform with a large catalog that is the
   // whole failover budget, every request, until each model has tripped
   // separately. Bench the key across the platform's catalog in one go.
+  // A 402 credit gate (#2705) proves the opposite of an empty wallet: free
+  // models on this key need no credits and still serve. It benches only the
+  // gated route — never the key across the platform, and it never feeds the
+  // empty-wallet streak below, or enough gated models would bench the free
+  // routes the provider just named.
+  const creditGate = isCreditGateRefusalError(err);
   if (isAccountSuspendedError(err)) {
     benchKeyAcrossPlatform(route, decision.durationMs, decision.source, skipKeys, 'reports the account suspended');
-  } else if (isPaymentRequiredError(err) && shouldBenchPaymentRequiredAcrossPlatform(route, err)) {
+  } else if (!creditGate && isPaymentRequiredError(err) && shouldBenchPaymentRequiredAcrossPlatform(route, err)) {
     // Default: a 402 cools only the route that failed (#2309: ElectronHub
     // "this request would exceed remaining balance" still serves a smaller
     // prompt on sibling models). Cross-model bench is for account gates:
     // APINex daily check-in, and shared-wallet providers (HuggingFace, #1239).
     benchKeyAcrossPlatform(route, decision.durationMs, decision.source, skipKeys,
       isApinexCheckinRequired(route.platform, err) ? 'requires daily website check-in' : 'is out of credits (402)');
-  } else if (isPaymentRequiredError(err) && decision.source === 'credit') {
+  } else if (!creditGate && isPaymentRequiredError(err) && decision.source === 'credit') {
     // A per-route 402 still counts toward the key's empty-wallet streak
     // (#2490): many models, no success, and the whole key is benched.
     noteKeyStreakFailure(keyCreditStreaks, route, decision, skipKeys, now);
@@ -1134,6 +1141,13 @@ export interface AttemptRecord {
 
 export function classifyAttemptError(err: any): AttemptErrorClass {
   if (isKeyAuthError(err)) return 'auth';
+  // A 402 credit gate (#2705) is a refused account, not an empty wallet: the
+  // provider says free models need no credits, so this model is outside the
+  // free set and waiting does not help. Before the generic payment class,
+  // which would otherwise swallow it; on the sanitized text, like the 403
+  // refusal below, so request-log replay reaches the same verdict. The day
+  // `credit` bench is unchanged (cooldownDecisionForError's payment path).
+  if (isCreditGateRefusalError({ status: err?.status, message: sanitizeProviderErrorMessage(err?.message) })) return 'account_refused';
   if (isPaymentRequiredError(err)) return 'out_of_credits';
   // A suspended key or account (#2350) is benched until a known time like a
   // tier 403, whatever status carried it: Groq's restricted organization is a

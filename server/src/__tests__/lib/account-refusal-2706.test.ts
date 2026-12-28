@@ -9,6 +9,7 @@ import { initDb } from '../../db/index.js';
 import {
   isAccountRefusalError,
   isAccountVerificationError,
+  isCreditGateRefusalError,
   isAccountSuspendedError,
   isKeyAuthError,
   isKeyScopedFailure,
@@ -17,13 +18,15 @@ import {
 } from '../../lib/error-classify.js';
 import {
   accountRefusedBody,
+  applyCooldownForError,
   classifyAttemptError,
   cooldownDecisionForError,
   recordRetryableFailure,
+  resetKeyStreaks,
   newFallbackState,
   exhaustedRetryError,
 } from '../../lib/fallback-loop.js';
-import { isOnCooldown, clearCooldownsForKey, MODEL_FORBIDDEN_COOLDOWN_MS } from '../../services/ratelimit.js';
+import { isOnCooldown, clearCooldownsForKey, MODEL_FORBIDDEN_COOLDOWN_MS, PAYMENT_REQUIRED_COOLDOWN_MS } from '../../services/ratelimit.js';
 import { getAllPenalties, type RouteResult } from '../../services/router.js';
 
 const err = (status: number, text: string) => Object.assign(new Error(text), { status });
@@ -174,5 +177,89 @@ describe('the answer', () => {
       ],
     });
     expect(body.status).toBe(502);
+  });
+});
+
+// #2705: the same refusal as a 402 credit gate. Captured from Septor Labs,
+// 28 Dec 2026; the free routes on the same key kept serving.
+const SEPTOR = 'Septor Labs API error 402: Insufficient credits to complete this request. '
+  + 'Free models such as minimax-m2.5-free need no credits. Add credits: https://septor.example/credits';
+const e402 = (text: string) => err(402, text);
+
+describe('a 402 credit gate is a refused account, not an empty wallet (#2705)', () => {
+  it('classifies the captured Septor wording as account_refused, key-scoped', () => {
+    expect(isCreditGateRefusalError(e402(SEPTOR))).toBe(true);
+    expect(isAccountRefusalError(e402(SEPTOR))).toBe(true);
+    expect(classifyAttemptError(e402(SEPTOR))).toBe('account_refused');
+    // The wallet behind THIS key cannot use the model; a credited sibling
+    // key is another account and may serve it at once.
+    expect(isKeyScopedFailure(e402(SEPTOR))).toBe(true);
+  });
+
+  it('accepts the singular wording and a stated status with no structured one', () => {
+    expect(isCreditGateRefusalError(e402('Relay API error 402: insufficient credit. The free model needs no credit.'))).toBe(true);
+    expect(isCreditGateRefusalError(new Error(SEPTOR))).toBe(true);
+    expect(classifyAttemptError(new Error(SEPTOR))).toBe('account_refused');
+  });
+
+  it.each([
+    ['bare insufficient credits', e402('Septor Labs API error 402: Insufficient credits to complete this request. Add credits: https://septor.example/credits')],
+    ['insufficient balance', e402('Relay API error 402: Insufficient balance. Free models need no credits.')],
+    ['insufficient_quota', e402('Relay API error 402: insufficient_quota. Free models need no credits.')],
+    ['would exceed remaining balance', e402('Relay API error 402: This request would exceed remaining balance. Free models need no credits.')],
+    ['daily quota with an upsell', e402('Relay API error 402: Daily quota exhausted; insufficient credits for more. Free models need no credits. Add credits to continue.')],
+    ['limit reached with an upsell', e402('Relay API error 402: Limit reached. Insufficient credits. Free models need no credits.')],
+    ['invalid key', e402('Relay API error 402: Invalid API key. Insufficient credits. Free models need no credits.')],
+    ['suspended account', e402('Relay API error 402: Your account has been suspended. Insufficient credits. Free models need no credits.')],
+    ['region', e402('Relay API error 402: Insufficient credits. Free models need no credits in your country.')],
+    ['content policy', e402('Relay API error 402: Insufficient credits. Free models need no credits. Flagged by our content policy.')],
+    ['challenge page', e402('Relay API error 402: <!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Insufficient credits. Free models need no credits.</body></html>')],
+    ['APINex check-in', e402('APINex API error 402: Daily check-in required. Insufficient credits. Free models need no credits.')],
+    ['bare 402', e402('Relay API error 402: Payment Required')],
+    ['TokenReply not permitted', err(403, 'TokenReply API error 403: not permitted')],
+  ])('keeps its own handling: %s', (_name, e) => {
+    expect(isCreditGateRefusalError(e)).toBe(false);
+    expect(classifyAttemptError(e)).not.toBe('account_refused');
+  });
+
+  it('is gated on the status, whatever the wording says', () => {
+    for (const status of [400, 403, 429, 500]) {
+      const text = `Relay API error ${status}: Insufficient credits. Free models need no credits.`;
+      expect(isCreditGateRefusalError(err(status, text)), String(status)).toBe(false);
+      expect(classifyAttemptError(err(status, text)), String(status)).not.toBe('account_refused');
+    }
+    // A structured status that disagrees with the stated one never matches.
+    expect(isCreditGateRefusalError(err(429, SEPTOR))).toBe(false);
+    expect(isCreditGateRefusalError(new Error('Insufficient credits. Free models need no credits.'))).toBe(false);
+  });
+
+  it('keeps the day-long credit bench and leaves the sibling key in play', () => {
+    const r = { ...route(), platform: 'septor', modelId: 'hermes-3-llama-3.1-405b-free', modelDbId: 270500, keyId: 270500 };
+    expect(cooldownDecisionForError(r, e402(SEPTOR))).toEqual({ durationMs: PAYMENT_REQUIRED_COOLDOWN_MS, source: 'credit' });
+
+    const state = newFallbackState();
+    recordRetryableFailure(r, e402(SEPTOR), state);
+    expect(isOnCooldown(r.platform, r.modelId, r.keyId)).toBe(true);
+    expect(state.skipKeys.has(`${r.platform}:${r.modelId}:${r.keyId}`)).toBe(true);
+    expect(state.skipModels.has(r.modelDbId)).toBe(false);
+    expect(getAllPenalties().find(p => p.modelDbId === r.modelDbId)).toBeUndefined();
+    clearCooldownsForKey(r.keyId);
+  });
+
+  it('never feeds the empty-wallet streak: gated models cannot bench the free routes', () => {
+    resetKeyStreaks();
+    const keyId = 270501;
+    const skipKeys = new Set<string>();
+    const start = Date.now();
+    // Five gated models over more than the streak's minimum span: an ordinary
+    // 402 streak would now bench the key on every model of the platform.
+    for (let i = 0; i < 5; i++) {
+      const r = { ...route(), platform: 'mistral', modelId: `gated-${i}`, modelDbId: 270510 + i, keyId };
+      applyCooldownForError(r, e402(SEPTOR), skipKeys, start + i * 3 * 60_000);
+      expect(isOnCooldown(r.platform, r.modelId, keyId)).toBe(true);
+    }
+    expect(skipKeys.size).toBe(0);
+    clearCooldownsForKey(keyId);
+    resetKeyStreaks();
   });
 });

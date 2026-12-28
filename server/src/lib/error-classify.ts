@@ -895,20 +895,61 @@ export function isAccountVerificationError(err: any): boolean {
 
 /** The provider refuses the account or its plan and says why (#2706). */
 export function isAccountRefusalError(err: any): boolean {
+  if (isCreditGateRefusalError(err)) return true;
   const msg = refusalCandidateText(err);
   return msg !== null && (ACCOUNT_GATE.test(msg) || PLAN_GATE.test(msg));
+}
+
+// #2705: the same refusal worded as a 402 credit gate. Septor answers a model
+// that has left its free set with "Insufficient credits to complete this
+// request. Free models such as minimax-m2.5-free need no credits. Add
+// credits: …" while the free routes on the same key keep serving. Read as an
+// ordinary empty wallet it exhausted as 429 `key_quota` with a 24 h return
+// time, and repeated gated models could trip the empty-wallet streak and
+// bench the key on the free models too.
+//
+// Both phrases are required: "insufficient credits" alone is an empty wallet
+// (stays `out_of_credits`), and the free-models contrast is what proves the
+// SELECTED model sits outside the free set while the key itself still works.
+// Generic phrase, not provider-scoped: judged on status and text alone like
+// the 403 family above, so request-log replay reaches the same verdict, and
+// any provider wording it this way means the same thing. A correctly paid
+// model pinned by a credit-less user gets the same answer; the quoted
+// provider text ("add credits, free models need none") stays truthful either
+// way, and waiting 24 h helps in neither case.
+const CREDIT_GATE_CREDITS = /\binsufficient credits?\b/;
+const CREDIT_GATE_FREE_MODELS = /\bfree models?\b.{0,80}\b(?:need|needs|require|requires) no credits?\b/;
+// APINex's daily check-in 402 has its own class and body; never fold it in.
+const CHECKIN_WORDING = /\bdaily check-?in\b/;
+// A dead credential or a suspended account keeps its own handling even when
+// the body also talks about credits. Wording-based, not the status-gated
+// classifiers: those judge 401/403s and say nothing about a 402.
+const DEAD_KEY_WORDING = /\b(?:invalid|incorrect|expired|disabled|revoked)[ _-]?api[ _-]?key\b|\bapi[ _-]?key (?:is )?(?:invalid|expired|disabled|revoked|not valid)\b/;
+
+export function isCreditGateRefusalError(err: any): boolean {
+  const msg = String(err?.message ?? '').toLowerCase().replace(/\s+/g, ' ');
+  // Cheap phrase gate first: this runs on the failover hot path, and almost
+  // every error is not a credit gate.
+  if (!CREDIT_GATE_CREDITS.test(msg) || !CREDIT_GATE_FREE_MODELS.test(msg)) return false;
+  const stated = msg.match(STATED_STATUS);
+  const statuses = [err?.status, stated && Number(stated[1] ?? stated[2])].filter(s => typeof s === 'number' && s !== 0);
+  if (statuses.length === 0 || statuses.some(s => s !== 402)) return false;
+  return !NOT_A_REFUSAL.test(msg) && !CHECKIN_WORDING.test(msg) && !DEAD_KEY_WORDING.test(msg)
+    && !SUSPENDED_ANY.test(msg) && !SUSPENDED_CODES.test(msg) && !isDailyQuotaExhaustedError(err);
 }
 
 // #2271: failures that are evidence about the KEY or its ACCOUNT, never about
 // the model: an empty wallet (402, or the same verdict worded under a 429 or
 // 403), a suspended plan, an invalid credential, an account that is not
-// verified yet (#2706). A sibling key is a different account and may serve the
-// same model fine, so these must stay out of the model's books (the model-level
-// failure window and the scorer penalties).
+// verified yet (#2706), or a 402 credit gate (#2705: the wallet behind THIS
+// key cannot use the model, a credited sibling key can). A sibling key is a
+// different account and may serve the same model fine, so these must stay out
+// of the model's books (the model-level failure window and the scorer
+// penalties).
 // A 403 that forbids the MODEL for this tier is not here: it is model evidence.
 export function isKeyScopedFailure(err: any): boolean {
   return isPaymentRequiredError(err) || isAccountSuspendedError(err) || isKeyAuthError(err) ||
-    isAccountScopedModelNotFound(err) || isAccountVerificationError(err);
+    isAccountScopedModelNotFound(err) || isAccountVerificationError(err) || isCreditGateRefusalError(err);
 }
 
 // #2466: Google still serves gemini-2.5-flash-lite to projects that used

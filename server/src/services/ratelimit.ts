@@ -1777,17 +1777,19 @@ const REFUSAL_LOG_AFTER_MS = 1_000;
 
 /**
  * The provider's own words when an active bench stands for a refused account or
- * plan (#2706), else null. No request is sent while the bench lasts, so the
- * reason comes from the request-log row of the failure that set it: that row is
- * persisted like the bench is, and already redacted. When the row is gone
- * (pruned), the bench reads as an ordinary cooldown.
+ * plan (#2706) or a 402 credit gate (#2705), else null. No request is sent
+ * while the bench lasts, so the reason comes from the request-log row of the
+ * failure that set it: that row is persisted like the bench is, and already
+ * redacted. When the row is gone (pruned), the bench reads as an ordinary
+ * cooldown. Ordinary `credit` benches never match the narrow credit-gate
+ * matcher, so widening the source changes nothing for an empty wallet.
  */
 export function getAccountRefusal(platform: string, modelId: string, keyId: number, now = Date.now()): string | null {
   return withDb(db => {
     const bench = db.prepare(`
-      SELECT set_at_ms FROM rate_limit_cooldowns
-       WHERE platform = ? AND model_id = ? AND key_id = ? AND expires_at_ms > ? AND source = 'tier'
-    `).get(platform, modelId, keyId, now) as { set_at_ms: number | null } | undefined;
+      SELECT set_at_ms, source FROM rate_limit_cooldowns
+       WHERE platform = ? AND model_id = ? AND key_id = ? AND expires_at_ms > ? AND source IN ('tier', 'credit')
+    `).get(platform, modelId, keyId, now) as { set_at_ms: number | null; source: CooldownSource } | undefined;
     if (bench?.set_at_ms == null) return null;
     const logTime = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
     // The unary + keeps SQLite on the created_at index: the window is a few
@@ -1801,7 +1803,11 @@ export function getAccountRefusal(platform: string, modelId: string, keyId: numb
       logTime(bench.set_at_ms - REFUSAL_LOG_BEFORE_MS), logTime(bench.set_at_ms + REFUSAL_LOG_AFTER_MS),
       platform, modelId, keyId,
     ) as { error: string | null }[];
-    return rows.find(row => isAccountRefusalError({ status: 403, message: row.error }))?.error ?? null;
+    // The bench source names the family (tier = 403 refusal, credit = 402
+    // credit gate) for log text that states no status; a stated status in the
+    // text still has to agree, so a row from another failure cannot match.
+    const status = bench.source === 'credit' ? 402 : 403;
+    return rows.find(row => isAccountRefusalError({ status, message: row.error }))?.error ?? null;
   }) ?? null;
 }
 
