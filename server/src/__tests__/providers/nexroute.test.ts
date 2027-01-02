@@ -35,12 +35,39 @@ describe('NexRoute free routes', () => {
     expect(JSON.stringify(parseKeysFromFile('NEXROUTE_API_KEY=test-key\n', '.env'))).toContain('nexroute');
   });
 
-  it('does not burn quota or mistake the public roster for credential validation', async () => {
-    const fetch = vi.spyOn(global, 'fetch');
+  it('validates keys on the quota-free per-model route, never the public roster or chat', async () => {
+    const fetch = vi.spyOn(global, 'fetch').mockResolvedValue(json({ id: model, object: 'model' }));
     const p = new NexRouteProvider();
-    expect(p.supportsKeyValidation).toBe(false);
-    await expect(p.validateKey('test')).rejects.toThrow('unknown');
-    expect(fetch).not.toHaveBeenCalled();
+    expect(p.supportsKeyValidation).toBe(true);
+    expect(p.keyCheckUnavailableReason).toBeNull();
+    await expect(p.validateKey('test-key')).resolves.toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][0]).toBe(`https://nexroute.run/v1/models/${model}`);
+    expect(fetch.mock.calls[0][1]?.method).toBe('GET');
+    expect(fetch.mock.calls[0][1]?.redirect).toBe('error');
+    expect(fetch.mock.calls[0][1]?.body).toBeUndefined();
+    expect(fetch.mock.calls[0][1]?.headers).toMatchObject({ Authorization: 'Bearer test-key' });
+  });
+
+  it('reports a 401 as an invalid key with the upstream reason', async () => {
+    vi.spyOn(global, 'fetch').mockResolvedValue(
+      json({ error: { message: 'Invalid API key', code: 'invalid_api_key' } }, 401));
+    await expect(new NexRouteProvider().validateKey('bad-key'))
+      .resolves.toEqual({ valid: false, error: 'NexRoute key validation failed (HTTP 401): Invalid API key' });
+  });
+
+  it.each([403, 404, 429, 500, 503])('treats HTTP %s validation as inconclusive, never valid or invalid', async status => {
+    vi.spyOn(global, 'fetch').mockResolvedValue(json({ error: 'nope' }, status));
+    await expect(new NexRouteProvider().validateKey('test-key'))
+      .rejects.toThrow('NexRoute key validation is inconclusive');
+  });
+
+  it('treats a network failure as inconclusive and refuses an empty key without fetching', async () => {
+    const fetch = vi.spyOn(global, 'fetch').mockRejectedValue(new TypeError('fetch failed'));
+    const p = new NexRouteProvider();
+    await expect(p.validateKey('test-key')).rejects.toThrow('fetch failed');
+    await expect(p.validateKey('  ')).resolves.toEqual({ valid: false, error: 'NexRoute API key is required' });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('shares one daily pool and provider-wide caps across chat and embeddings', () => {

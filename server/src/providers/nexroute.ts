@@ -1,7 +1,7 @@
 import type { ChatCompletionChunk, ChatCompletionResponse, ChatMessage } from '@freellmapi/shared/types.js';
 import { contentToString } from '../lib/content.js';
 import type { CompletionOptions, KeyValidationResult, ProviderFetchOptions } from './base.js';
-import { providerRequestError } from './base.js';
+import { providerHttpError, providerRequestError } from './base.js';
 import { OpenAICompatProvider } from './openai-compat.js';
 import type { QuotaObservationContext } from '../services/provider-quota.js';
 
@@ -32,21 +32,29 @@ function checkResponse(actual: unknown, usage: unknown): void {
 /** https://nexroute.run/docs — e-mail signup, no card; the free tier shares
  * 100,000 tokens and 200 requests per account per UTC day across
  * granite-4.0-h-micro chat and bge-base-en-v1.5 embeddings (public config
- * and docs checked 2027-01-01; live-key behaviour not yet verified). The
- * public roster also lists paid models, so chat is pinned to the one free id
- * and any other id is refused before a request can debit a balance.
+ * and docs checked 2027-01-01; live behaviour verified by the NexRoute
+ * maintainer against a real key the same day, PR #2787). The public roster
+ * also lists paid models, so chat is pinned to the one free id and any
+ * other id is refused before a request can debit a balance.
  * Catalog-only: no bundled rows or automatic discovery that bypasses tiers. */
 export class NexRouteProvider extends OpenAICompatProvider {
   constructor() {
     super({ platform: 'nexroute', name: 'NexRoute', baseUrl: NEXROUTE_BASE_URL });
   }
 
-  override get supportsKeyValidation(): boolean { return false; }
-  override async validateKey(_apiKey: string): Promise<KeyValidationResult> {
-    // GET /v1/models is public and no authenticated read-only endpoint is
-    // documented. Do not consume the shared daily quota for a health probe;
-    // the first actual served request establishes credential health.
-    throw new Error('NexRoute has no documented free credential-validation endpoint; key validity is unknown (no quota spent)');
+  override async validateKey(apiKey: string): Promise<KeyValidationResult> {
+    if (!apiKey.trim()) return { valid: false, error: 'NexRoute API key is required' };
+    // GET /v1/models is public, so it cannot distinguish a bad key. The
+    // per-model route requires the key (200 valid, 401 bad) and, per the
+    // maintainer's live check, does not draw on the shared daily free
+    // quota — unlike a chat probe. Anything else is inconclusive: thrown,
+    // so health records an error without disabling the key.
+    const res = await this.fetchWithTimeout(`${NEXROUTE_BASE_URL}/models/${NEXROUTE_FREE_CHAT_MODEL}`, {
+      method: 'GET', redirect: 'error', headers: { Authorization: `Bearer ${apiKey}` },
+    }, 10_000, { timeoutBounds: 'request' });
+    if (res.status === 401) return this.validationResult(res);
+    if (!res.ok) throw providerHttpError(res, 'NexRoute key validation is inconclusive');
+    return true;
   }
 
   protected override fetchWithTimeout(url: string, init: RequestInit, timeoutMs?: number,

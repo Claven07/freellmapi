@@ -129,11 +129,11 @@ register(new KiosAPIProvider());
 // (reset 00:00 UTC, 1 request/second/key, output capped at 2048 tokens);
 // past quota with no balance the docs state 429 free_quota_exceeded with
 // Retry-After. GET /v1/models is public and also lists paid models, so the
-// adapter pins the free ids, refuses any other chat id before fetching, and
-// does not validate keys against the public roster (no authenticated
-// read-only endpoint is documented; health probes must not spend the daily
-// quota). Live-key behaviour is not yet verified. Model rows live in the
-// hosted catalog, never seeded here.
+// adapter pins the free ids and refuses any other chat id before fetching.
+// Key validation uses GET /v1/models/{id}, which the NexRoute maintainer
+// verified live on 2027-01-01 requires the key (200/401) and does not draw
+// on the daily free quota. Model rows live in the hosted catalog, never
+// seeded here.
 register(new NexRouteProvider());
 register(new TyphoonProvider());
 register(new PlugskyProvider());
